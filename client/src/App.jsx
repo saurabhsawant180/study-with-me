@@ -102,7 +102,7 @@ function App() {
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
-  const API_URL = "http://localhost:5000";
+  const API_URL = "https://study-with-me-backend.onrender.com";
   const loadNotes = async () => {
     const token = localStorage.getItem("studyToken");
     if (!token) return;
