@@ -1,5 +1,6 @@
 
 import React, { useState, useEffect } from "react";
+import { io } from "socket.io-client";
 
 import {
   BookOpen,
@@ -80,7 +81,7 @@ function App() {
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
-  const API_URL = "https://study-with-me-backend.onrender.com";
+ const API_URL = "http://localhost:5000";
   const loadNotes = async () => {
     const token = localStorage.getItem("studyToken");
     if (!token) return;
@@ -106,7 +107,7 @@ function App() {
           id: note._id,
           author: note.author?.name || "Student",
           uploadedByCurrentUser:
-            String(note.author?._id || note.author) === String(currentUser?.id),
+            String(note.author?._id || note.author) === String(currentUser?.id || currentUser?._id || currentUser?.userId),
           credits: 0,
           type: note.fileName?.split(".").pop()?.toUpperCase() || "FILE"
         }))
@@ -495,7 +496,7 @@ function App() {
 
   const isGroupMember = (group) =>
     (group.members || []).some(member =>
-      String(member?._id || member) === String(currentUser?.id)
+      String(member?._id || member) === String(currentUser?.id || currentUser?._id || currentUser?.userId)
     );
 
   // ----------------------------------
@@ -1147,7 +1148,14 @@ function App() {
         {/* CHAT ROOM */}
         {/* ---------------------------------- */}
 
-        {page === "Chat Room" && <ChatRoom />}
+        {page === "Chat Room" && (
+          <ChatRoom
+            groups={groups}
+            currentUser={currentUser}
+            apiUrl={API_URL}
+            notify={notify}
+          />
+        )}
 
         {/* ---------------------------------- */}
         {/* LEADERBOARD */}
@@ -1708,100 +1716,190 @@ function ResourceCard({ resource, onDownload }) {
 }
 
 // ----------------------------------
-// CHAT ROOM COMPONENT
+// GROUP CHAT ROOM COMPONENT
 // ----------------------------------
 
-function ChatRoom() {
-
-  const [messages, setMessages] = useState([
-
-    {
-      name: "Rahul",
-      text: "Hey everyone! Anyone studying DBMS?"
-    },
-
-    {
-      name: "Priya",
-      text: "Yes! Let's prepare together."
-    }
-
-  ]);
-
+function ChatRoom({ groups, currentUser, apiUrl, notify }) {
+  // Login API currently returns { id, name, email }; support MongoDB's _id too.
+  const userId = currentUser?.id || currentUser?._id || currentUser?.userId || "";
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [messages, setMessages] = useState([]);
   const [message, setMessage] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const [socket, setSocket] = useState(null);
 
-  const send = (e) => {
-
-    e.preventDefault();
-
-    if (!message.trim()) return;
-
-    setMessages(previous => [
-
-      ...previous,
-
-      {
-        name: "You",
-        text: message.trim()
-      }
-
-    ]);
-
-    setMessage("");
-
-  };
-
-  return (
-
-    <section className="section">
-
-      <h2>Community Chat 💬</h2>
-
-      <p>Talk, share ideas and learn together.</p>
-
-      <div className="chat-box">
-
-        <div className="chat-messages">
-
-          {messages.map((m, index) => (
-
-            <div
-              className="chat-message"
-              key={index}
-            >
-
-              <b>{m.name}</b>
-
-              <p>{m.text}</p>
-
-            </div>
-
-          ))}
-
-        </div>
-
-        <form
-          className="chat-input"
-          onSubmit={send}
-        >
-
-          <input
-            value={message}
-            onChange={e => setMessage(e.target.value)}
-            placeholder="Write a message..."
-          />
-
-          <button type="submit">
-            Send
-          </button>
-
-        </form>
-
-      </div>
-
-    </section>
-
+  const myGroups = groups.filter(group =>
+    (group.members || []).some(member =>
+      String(member?._id || member?.id || member) === String(userId)
+    )
   );
 
+  // If the selected group is no longer available, clear the selection.
+  useEffect(() => {
+    if (selectedGroupId && !myGroups.some(group => String(group.id || group._id) === String(selectedGroupId))) {
+      setSelectedGroupId("");
+    }
+  }, [groups, selectedGroupId, userId]);
+
+  useEffect(() => {
+    if (!selectedGroupId || !userId) {
+      setMessages([]);
+      return undefined;
+    }
+
+    let active = true;
+    const token = localStorage.getItem("studyToken");
+
+    const loadMessages = async () => {
+      setLoading(true);
+      setChatError("");
+      try {
+        const response = await fetch(`${apiUrl}/api/chat/${selectedGroupId}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || "Could not load chat history.");
+        if (active) setMessages(Array.isArray(data.messages) ? data.messages : []);
+      } catch (error) {
+        if (active) setChatError(error.message || "Could not load chat history.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadMessages();
+
+    const chatSocket = io(apiUrl, { transports: ["websocket", "polling"] });
+    setSocket(chatSocket);
+
+    chatSocket.on("connect", () => {
+      chatSocket.emit("joinGroup", { groupId: selectedGroupId, userId });
+    });
+    chatSocket.on("newMessage", incoming => {
+      if (!active) return;
+      setMessages(previous =>
+        previous.some(item => item._id === incoming._id)
+          ? previous
+          : [...previous, incoming]
+      );
+    });
+    chatSocket.on("chatError", errorMessage => {
+      if (active) setChatError(
+        typeof errorMessage === "string" ? errorMessage : "Unable to access this group chat."
+      );
+    });
+    chatSocket.on("connect_error", () => {
+      if (active) setChatError("Could not connect to live chat. Check that the backend is running.");
+    });
+
+    return () => {
+      active = false;
+      chatSocket.disconnect();
+      setSocket(null);
+    };
+  }, [selectedGroupId, apiUrl, userId]);
+
+  const sendMessage = event => {
+    event.preventDefault();
+    const cleanMessage = message.trim();
+    if (!cleanMessage || !selectedGroupId || !userId || !socket?.connected) return;
+
+    socket.emit("sendMessage", {
+      groupId: selectedGroupId,
+      userId,
+      message: cleanMessage
+    });
+    setMessage("");
+  };
+
+  const selectedGroup = myGroups.find(
+    group => String(group.id || group._id) === String(selectedGroupId)
+  );
+
+  return (
+    <section className="section">
+      <h2>Study Group Chat 💬</h2>
+      <p>Choose one of your groups to chat with its members.</p>
+
+      {!userId ? (
+        <p>Your login session is missing a user ID. Please log out and log in again.</p>
+      ) : myGroups.length === 0 ? (
+        <p>Join a study group first. Then its private chat will appear here.</p>
+      ) : (
+        <>
+          <label htmlFor="chat-group-select">Select Study Group</label>
+          <select
+            id="chat-group-select"
+            value={selectedGroupId}
+            onChange={event => {
+              setMessages([]);
+              setChatError("");
+              setSelectedGroupId(event.target.value);
+            }}
+            style={{
+              display: "block",
+              width: "100%",
+              maxWidth: "420px",
+              padding: "12px",
+              margin: "10px 0 20px",
+              border: "1px solid #ddd",
+              borderRadius: "8px"
+            }}
+          >
+            <option value="">Choose a group...</option>
+            {myGroups.map(group => {
+              const id = group.id || group._id;
+              return <option key={id} value={id}>{group.name}</option>;
+            })}
+          </select>
+
+          {selectedGroup && (
+            <div className="chat-box">
+              <div style={{ padding: "12px 16px", borderBottom: "1px solid #eee" }}>
+                <strong>{selectedGroup.name}</strong>
+                <p style={{ margin: "4px 0 0", color: "#777" }}>
+                  {selectedGroup.subject} · Private group chat
+                </p>
+              </div>
+
+              <div className="chat-messages" style={{ minHeight: "280px", maxHeight: "420px", overflowY: "auto" }}>
+                {loading && <p>Loading chat history...</p>}
+                {!loading && messages.length === 0 && <p>No messages yet. Start the conversation!</p>}
+                {messages.map(item => (
+                  <div className="chat-message" key={item._id}>
+                    <b>{item.sender?.name || "Student"}</b>
+                    <p>{item.message}</p>
+                    <small style={{ color: "#888" }}>
+                      {item.createdAt ? new Date(item.createdAt).toLocaleString() : ""}
+                    </small>
+                  </div>
+                ))}
+              </div>
+
+              {chatError && (
+                <p role="alert" style={{ color: "#b42318", padding: "0 12px" }}>{chatError}</p>
+              )}
+
+              <form className="chat-input" onSubmit={sendMessage}>
+                <input
+                  value={message}
+                  onChange={event => setMessage(event.target.value)}
+                  placeholder="Write a message..."
+                  maxLength={2000}
+                  disabled={!socket?.connected}
+                />
+                <button type="submit" disabled={!message.trim() || !socket?.connected}>Send</button>
+              </form>
+              {!socket?.connected && (
+                <p style={{ padding: "0 12px", color: "#777" }}>Connecting to live chat...</p>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
 }
 
 export default App;
