@@ -26,45 +26,7 @@ import {
 import "./App.css";
 import "./Pomodoro.css";
 
-// ----------------------------------
-// INITIAL DEMO DATA
-// ----------------------------------
-
-const initialResources = [
-  {
-    id: 1,
-    title: "DBMS Complete Notes",
-    subject: "Database Management",
-    author: "Rahul Sharma",
-    credits: 5,
-    type: "PDF"
-  },
-  {
-    id: 2,
-    title: "Operating System Notes",
-    subject: "Operating Systems",
-    author: "Priya Patel",
-    credits: 3,
-    type: "PDF"
-  },
-  {
-    id: 3,
-    title: "Java Programming Assignment",
-    subject: "Programming",
-    author: "Aman Verma",
-    credits: 2,
-    type: "PDF"
-  },
-  {
-    id: 4,
-    title: "Computer Networks Notes",
-    subject: "Networking",
-    author: "Sneha Shah",
-    credits: 4,
-    type: "PDF"
-  }
-];
-
+// Study groups remain browser-local until their MongoDB migration.
 const initialGroups = [
   {
     id: 1,
@@ -105,7 +67,132 @@ function readStorage(key, fallback) {
 // MAIN APPLICATION
 // ----------------------------------
 
+const authInputStyle = {
+  width: "100%",
+  padding: "13px",
+  margin: "10px 0",
+  border: "1px solid #ddd",
+  borderRadius: "8px",
+  boxSizing: "border-box",
+  fontSize: "15px"
+};
+
+const authButtonStyle = {
+  width: "100%",
+  padding: "13px",
+  marginTop: "15px",
+  border: "none",
+  borderRadius: "8px",
+  background: "#5b4bdb",
+  color: "white",
+  fontSize: "16px",
+  fontWeight: "bold",
+  cursor: "pointer"
+};
+
 function App() {
+  // AUTHENTICATION: accounts are stored in MongoDB through the backend API
+  const [currentUser, setCurrentUser] = useState(() =>
+    readStorage("studyUser", null)
+  );
+  const [authMode, setAuthMode] = useState("login");
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const API_URL = "http://localhost:5000";
+  const loadNotes = async () => {
+    const token = localStorage.getItem("studyToken");
+    if (!token) return;
+
+    setNotesLoading(true);
+
+    try {
+      const response = await fetch(`${API_URL}/api/notes`, {
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not load notes");
+      }
+
+      setResources(
+        (data.notes || []).map(note => ({
+          ...note,
+          id: note._id,
+          author: note.author?.name || "Student",
+          uploadedByCurrentUser:
+            String(note.author?._id || note.author) === String(currentUser?.id),
+          credits: 0,
+          type: note.fileName?.split(".").pop()?.toUpperCase() || "FILE"
+        }))
+      );
+    } catch (error) {
+      console.error("Loading notes failed:", error);
+      notify(error.message);
+    } finally {
+      setNotesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) loadNotes();
+  }, [currentUser]);
+
+  const handleAuth = async (e) => {
+    e.preventDefault();
+    setAuthError("");
+    setAuthLoading(true);
+
+    try {
+      const endpoint = authMode === "register"
+        ? "/api/auth/register"
+        : "/api/auth/login";
+
+      const payload = authMode === "register"
+        ? { name: authName, email: authEmail, password: authPassword }
+        : { email: authEmail, password: authPassword };
+
+      const response = await fetch(`${API_URL}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || "Authentication failed");
+      }
+
+      localStorage.setItem("studyToken", data.token);
+      localStorage.setItem("studyUser", JSON.stringify(data.user));
+      setCurrentUser(data.user);
+      setProfileName(data.user.name);
+      setAuthPassword("");
+      setAuthError("");
+    } catch (error) {
+      setAuthError(error.message || "Cannot connect to the server.");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("studyToken");
+    localStorage.removeItem("studyUser");
+    setCurrentUser(null);
+    setAuthMode("login");
+    setAuthName("");
+    setAuthEmail("");
+    setAuthPassword("");
+  };
 
   const [page, setPage] = useState("Dashboard");
 
@@ -116,9 +203,8 @@ function App() {
   });
 
   // Persistent resources
-  const [resources, setResources] = useState(() => {
-    return readStorage("studyResources", initialResources);
-  });
+  const [resources, setResources] = useState([]);
+  const [notesLoading, setNotesLoading] = useState(false);
 
   // Persistent groups
   const [groups, setGroups] = useState(() => {
@@ -131,7 +217,7 @@ function App() {
   });
   // Student profile information
   const [profileName, setProfileName] = useState(() =>
-    readStorage("profileName", "Student")
+    readStorage("profileName", currentUser?.name || "Student")
   );
 
   const [profileBio, setProfileBio] = useState(() =>
@@ -167,11 +253,6 @@ function App() {
 		localStorage.setItem("profileBio", JSON.stringify(profileBio));
 		localStorage.setItem("profilePhoto", JSON.stringify(profilePhoto));
       localStorage.setItem("studyCredits", JSON.stringify(credits));
-
-      localStorage.setItem(
-        "studyResources",
-        JSON.stringify(resources)
-      );
 
       localStorage.setItem(
         "studyGroups",
@@ -270,45 +351,37 @@ function App() {
   // DOWNLOAD RESOURCE
   // ----------------------------------
 
-  const downloadResource = (resource) => {
-
-    // Sample resources don't have actual files
-    if (!resource.fileData) {
-      notify("This sample resource has no attached file. Upload your own notes to test downloading.");
-      return;
-    }
-
-    // Check credits
-    if (credits < resource.credits) {
-      notify("Not enough credits! Please upload notes to earn credits.");
+  const downloadResource = async (resource) => {
+    const token = localStorage.getItem("studyToken");
+    if (!token) {
+      notify("Please log in again to download notes.");
       return;
     }
 
     try {
-
-      const link = document.createElement("a");
-
-      link.href = resource.fileData;
-      link.download = resource.fileName || resource.title;
-
-      document.body.appendChild(link);
-
-      link.click();
-
-      document.body.removeChild(link);
-
-      // Deduct credits
-      setCredits(previous => previous - resource.credits);
-
-      notify(
-        "Download successful! " +
-        resource.credits +
-        " credits deducted."
+      const response = await fetch(
+        `${API_URL}/api/notes/${resource.id}/download`,
+        { headers: { Authorization: `Bearer ${token}` } }
       );
 
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || "Could not download note");
+      }
+
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = resource.fileName || resource.title;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      notify("Download successful!");
     } catch (error) {
-      console.error(error);
-      notify("Unable to download this file.");
+      console.error("Download error:", error);
+      notify(error.message || "Unable to download this file.");
     }
   };
 
@@ -316,103 +389,59 @@ function App() {
   // UPLOAD RESOURCE
   // ----------------------------------
 
-  const uploadResource = (e) => {
-
+  const uploadResource = async (e) => {
     e.preventDefault();
 
-    if (!title.trim() || !subject.trim()) {
-      notify("Please enter resource title and subject.");
+    if (!title.trim() || !subject.trim() || !file) {
+      notify("Please enter a title, subject and select a file.");
       return;
     }
 
-    if (!file) {
-      notify("Please select a file to upload.");
-      return;
-    }
-
-    // Allowed extensions
-    const allowedTypes = [
-      "pdf",
-      "doc",
-      "docx",
-      "ppt",
-      "pptx"
-    ];
-
-    const extension = file.name
-      .split(".")
-      .pop()
-      .toLowerCase();
+    const allowedTypes = ["pdf", "doc", "docx", "ppt", "pptx"];
+    const extension = file.name.split(".").pop().toLowerCase();
 
     if (!allowedTypes.includes(extension)) {
       notify("Only PDF, DOC, DOCX, PPT and PPTX files are allowed.");
       return;
     }
 
-    // Maximum 300 KB per file for this browser demo
-    const MAX_FILE_SIZE = 300 * 1024;
-
-    if (file.size > MAX_FILE_SIZE) {
-      notify("File is too large. Please select a file below 300 KB.");
+    if (file.size > 5 * 1024 * 1024) {
+      notify("File is too large. Maximum file size is 5 MB.");
       return;
     }
 
-    const reader = new FileReader();
+    const formData = new FormData();
+    formData.append("title", title.trim());
+    formData.append("subject", subject.trim());
+    formData.append("file", file);
 
-    const form = e.currentTarget;
+    try {
+      const response = await fetch(`${API_URL}/api/notes/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem("studyToken")}`
+        },
+        body: formData
+      });
 
-    reader.onload = () => {
+      const data = await response.json();
 
-      const newResource = {
-        id: Date.now(),
-        title: title.trim(),
-        subject: subject.trim(),
-        author: "You",
-        credits: 2,
-        type: extension.toUpperCase(),
-        fileName: file.name,
-        fileData: reader.result,
-        fileSize: file.size
-      };
-
-      try {
-
-        // Save resource
-        setResources(previous => [
-          newResource,
-          ...previous
-        ]);
-
-        // Reward credits
-        setCredits(previous => previous + 2);
-
-        // Clear form
-        setTitle("");
-        setSubject("");
-        setFile(null);
-
-        form.reset();
-
-        notify("Notes uploaded successfully! You earned 2 credits.");
-
-        // Navigate to Explore
-        setPage("Explore Notes");
-
-      } catch (error) {
-
-        console.error(error);
-
-        notify("Upload failed. Please try again.");
-
+      if (!response.ok) {
+        throw new Error(data.message || "Upload failed");
       }
-    };
 
-    reader.onerror = () => {
-      notify("Unable to read this file.");
-    };
+      setTitle("");
+      setSubject("");
+      setFile(null);
+      e.target.reset();
 
-    // Convert file into browser-readable data
-    reader.readAsDataURL(file);
+      await loadNotes();
+      notify("Notes uploaded successfully!");
+      setPage("Explore Notes");
+    } catch (error) {
+      console.error("Upload error:", error);
+      notify(error.message || "Upload failed. Please try again.");
+    }
   };
 
   // ----------------------------------
@@ -477,7 +506,7 @@ function App() {
   // PROFILE STATISTICS
   // ----------------------------------
 
-  const myResources = resources.filter((resource) => resource.author === "You");
+  const myResources = resources.filter((resource) => resource.uploadedByCurrentUser);
   const notesShared = myResources.length;
   const contributionRank =
     notesShared >= 5 ? "Gold" : notesShared >= 2 ? "Silver" : "Bronze";
@@ -485,6 +514,112 @@ function App() {
   // ----------------------------------
   // USER INTERFACE
   // ----------------------------------
+
+  // Show login/register until a user has authenticated
+  if (!currentUser) {
+    return (
+      <div style={{
+        minHeight: "100vh",
+        display: "flex",
+        justifyContent: "center",
+        alignItems: "center",
+        background: "#f5f3ff",
+        padding: "20px"
+      }}>
+        <form onSubmit={handleAuth} style={{
+          width: "100%",
+          maxWidth: "420px",
+          background: "white",
+          padding: "35px",
+          borderRadius: "18px",
+          boxShadow: "0 10px 35px rgba(0,0,0,0.08)"
+        }}>
+          <h1 style={{ color: "#5b4bdb", textAlign: "center" }}>
+            📚 StudyWithMe
+          </h1>
+
+          <h2 style={{ textAlign: "center" }}>
+            {authMode === "login" ? "Welcome Back!" : "Create Your Account"}
+          </h2>
+
+          <p style={{ textAlign: "center", color: "#777" }}>
+            {authMode === "login"
+              ? "Login to continue learning."
+              : "Join the Study With Me community."}
+          </p>
+
+          {authMode === "register" && (
+            <input
+              style={authInputStyle}
+              type="text"
+              placeholder="Your name"
+              value={authName}
+              onChange={(e) => setAuthName(e.target.value)}
+              required
+            />
+          )}
+
+          <input
+            style={authInputStyle}
+            type="email"
+            placeholder="Email address"
+            value={authEmail}
+            onChange={(e) => setAuthEmail(e.target.value)}
+            required
+          />
+
+          <input
+            style={authInputStyle}
+            type="password"
+            placeholder="Password (minimum 6 characters)"
+            value={authPassword}
+            onChange={(e) => setAuthPassword(e.target.value)}
+            minLength={6}
+            required
+          />
+
+          {authError && (
+            <p style={{ color: "red", textAlign: "center" }}>
+              {authError}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={authLoading}
+            style={{ ...authButtonStyle, opacity: authLoading ? 0.7 : 1 }}
+          >
+            {authLoading
+              ? "Please wait..."
+              : authMode === "login" ? "Login" : "Register"}
+          </button>
+
+          <p style={{ textAlign: "center", marginTop: "20px" }}>
+            {authMode === "login"
+              ? "Don't have an account?"
+              : "Already have an account?"}
+            {" "}
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode(authMode === "login" ? "register" : "login");
+                setAuthError("");
+              }}
+              style={{
+                border: "none",
+                background: "none",
+                color: "#5b4bdb",
+                cursor: "pointer",
+                fontWeight: "bold"
+              }}
+            >
+              {authMode === "login" ? "Register" : "Login"}
+            </button>
+          </p>
+        </form>
+      </div>
+    );
+  }
 
   return (
 
@@ -571,7 +706,21 @@ function App() {
               )}
             </div>
 
-            <span>{profileName}</span>
+            <span>{currentUser.name}</span>
+
+            <button
+              onClick={handleLogout}
+              style={{
+                marginLeft: "12px",
+                padding: "8px 12px",
+                border: "none",
+                borderRadius: "7px",
+                background: "#eee",
+                cursor: "pointer"
+              }}
+            >
+              Logout
+            </button>
 
           </div>
 
@@ -669,7 +818,7 @@ function App() {
                 <h2>
                   {
                     resources.filter(
-                      r => r.author === "You"
+                      r => r.uploadedByCurrentUser
                     ).length
                   }
                 </h2>
@@ -774,6 +923,8 @@ function App() {
               />
 
             </div>
+
+            {notesLoading && <p>Loading notes...</p>}
 
             <div className="resource-grid">
 
@@ -1188,7 +1339,7 @@ function App() {
                       <strong>{resource.title}</strong>
                       <p>{resource.subject}</p>
                     </div>
-                    <span>+2 Credits</span>
+                    <span>Uploaded</span>
                   </div>
                 ))
               )}
