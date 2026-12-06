@@ -26,28 +26,6 @@ import {
 import "./App.css";
 import "./Pomodoro.css";
 
-// Study groups remain browser-local until their MongoDB migration.
-const initialGroups = [
-  {
-    id: 1,
-    name: "DBMS Study Circle",
-    subject: "Database Management",
-    members: 24
-  },
-  {
-    id: 2,
-    name: "Java Developers",
-    subject: "Programming",
-    members: 18
-  },
-  {
-    id: 3,
-    name: "Exam Preparation",
-    subject: "General Studies",
-    members: 35
-  }
-];
-
 // ----------------------------------
 // SAFE LOCAL STORAGE HELPERS
 // ----------------------------------
@@ -141,8 +119,35 @@ function App() {
     }
   };
 
+  const loadGroups = async () => {
+    const token = localStorage.getItem("studyToken");
+    if (!token) return;
+
+    setGroupsLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/groups`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not load study groups");
+      setGroups((data.groups || []).map(group => ({
+        ...group,
+        id: group._id,
+        members: group.members || []
+      })));
+    } catch (error) {
+      console.error("Loading groups failed:", error);
+      notify(error.message);
+    } finally {
+      setGroupsLoading(false);
+    }
+  };
+
   useEffect(() => {
-    if (currentUser) loadNotes();
+    if (currentUser) {
+      loadNotes();
+      loadGroups();
+    }
   }, [currentUser]);
 
   const handleAuth = async (e) => {
@@ -206,15 +211,13 @@ function App() {
   const [resources, setResources] = useState([]);
   const [notesLoading, setNotesLoading] = useState(false);
 
-  // Persistent groups
-  const [groups, setGroups] = useState(() => {
-    return readStorage("studyGroups", initialGroups);
-  });
-
-  // Persistent joined groups
-  const [joined, setJoined] = useState(() => {
-    return readStorage("joinedGroups", []);
-  });
+  // Study groups are loaded and saved through MongoDB
+  const [groups, setGroups] = useState([]);
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupSubject, setGroupSubject] = useState("");
+  const [groupDescription, setGroupDescription] = useState("");
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
   // Student profile information
   const [profileName, setProfileName] = useState(() =>
     readStorage("profileName", currentUser?.name || "Student")
@@ -254,16 +257,6 @@ function App() {
 		localStorage.setItem("profilePhoto", JSON.stringify(profilePhoto));
       localStorage.setItem("studyCredits", JSON.stringify(credits));
 
-      localStorage.setItem(
-        "studyGroups",
-        JSON.stringify(groups)
-      );
-
-      localStorage.setItem(
-        "joinedGroups",
-        JSON.stringify(joined)
-      );
-
     } catch (error) {
       console.error("Storage saving error:", error);
       setNotice(
@@ -272,9 +265,6 @@ function App() {
     }
 	}, [
 	  credits,
-	  resources,
-	  groups,
-	  joined,
 	  profileName,
 	  profileBio,
 	  profilePhoto
@@ -445,31 +435,68 @@ function App() {
   };
 
   // ----------------------------------
-  // JOIN STUDY GROUP
+  // CREATE, JOIN AND LEAVE STUDY GROUPS
   // ----------------------------------
 
-  const joinGroup = (group) => {
-
-    if (joined.includes(group.id)) {
-      notify("You already joined this group.");
+  const createGroup = async (e) => {
+    e.preventDefault();
+    if (!groupName.trim() || !groupSubject.trim()) {
+      notify("Enter a group name and subject.");
       return;
     }
 
-    setJoined(previous => [
-      ...previous,
-      group.id
-    ]);
+    setGroupSubmitting(true);
+    try {
+      const response = await fetch(`${API_URL}/api/groups`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${localStorage.getItem("studyToken")}`
+        },
+        body: JSON.stringify({
+          name: groupName.trim(),
+          subject: groupSubject.trim(),
+          description: groupDescription.trim()
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Could not create group");
 
-    setGroups(previous =>
-      previous.map(g =>
-        g.id === group.id
-          ? { ...g, members: g.members + 1 }
-          : g
-      )
-    );
-
-    notify("Successfully joined " + group.name);
+      setGroupName("");
+      setGroupSubject("");
+      setGroupDescription("");
+      await loadGroups();
+      notify("Study group created successfully!");
+    } catch (error) {
+      console.error("Create group failed:", error);
+      notify(error.message);
+    } finally {
+      setGroupSubmitting(false);
+    }
   };
+
+  const updateGroupMembership = async (group, action) => {
+    try {
+      const response = await fetch(`${API_URL}/api/groups/${group.id}/${action}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem("studyToken")}`
+        }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || `Could not ${action} group`);
+      await loadGroups();
+      notify(action === "join" ? `Joined ${group.name}!` : `Left ${group.name}.`);
+    } catch (error) {
+      console.error(`Group ${action} failed:`, error);
+      notify(error.message);
+    }
+  };
+
+  const isGroupMember = (group) =>
+    (group.members || []).some(member =>
+      String(member?._id || member) === String(currentUser?.id)
+    );
 
   // ----------------------------------
   // NAVIGATION
@@ -1049,51 +1076,63 @@ function App() {
           <section className="section">
 
             <h2>Find Your Study Community 👥</h2>
+            <p>Create a group or join students who share your interests.</p>
 
-            <p>
-              Connect with students who share your interests.
-            </p>
+            <form className="upload-form" onSubmit={createGroup}>
+              <h3>Create a Study Group</h3>
+              <label>Group Name</label>
+              <input
+                value={groupName}
+                onChange={e => setGroupName(e.target.value)}
+                placeholder="e.g. DBMS Study Circle"
+                required
+              />
+              <label>Subject</label>
+              <input
+                value={groupSubject}
+                onChange={e => setGroupSubject(e.target.value)}
+                placeholder="e.g. Database Management"
+                required
+              />
+              <label>Description (optional)</label>
+              <textarea
+                value={groupDescription}
+                onChange={e => setGroupDescription(e.target.value)}
+                placeholder="What will your group study?"
+                rows="3"
+              />
+              <button className="submit-btn" type="submit" disabled={groupSubmitting}>
+                {groupSubmitting ? "Creating..." : "Create Group"}
+              </button>
+            </form>
 
+            <h3>Available Study Groups</h3>
+            {groupsLoading && <p>Loading study groups...</p>}
             <div className="resource-grid">
-
-              {groups.map(group => (
-
-                <div
-                  className="resource-card"
-                  key={group.id}
-                >
-
-                  <div className="group-icon">
-
-                    <Users size={28} />
-
+              {groups.map(group => {
+                const isMember = isGroupMember(group);
+                return (
+                  <div className="resource-card" key={group.id}>
+                    <div className="group-icon"><Users size={28} /></div>
+                    <h3>{group.name}</h3>
+                    <p>{group.subject}</p>
+                    {group.description && <p>{group.description}</p>}
+                    <p>{group.members.length} members</p>
+                    <small>Created by {group.createdBy?.name || "Student"}</small>
+                    <button
+                      className="download-btn"
+                      onClick={() => updateGroupMembership(group, isMember ? "leave" : "join")}
+                    >
+                      {isMember ? "Leave Group" : "Join Group"}
+                    </button>
                   </div>
-
-                  <h3>{group.name}</h3>
-
-                  <p>{group.subject}</p>
-
-                  <p>{group.members} members</p>
-
-                  <button
-                    className="download-btn"
-                    onClick={() => joinGroup(group)}
-                  >
-
-                    {joined.includes(group.id)
-                      ? "Joined ✓"
-                      : "Join Group"}
-
-                  </button>
-
-                </div>
-
-              ))}
-
+                );
+              })}
+              {!groupsLoading && groups.length === 0 && (
+                <p>No study groups yet. Create the first one!</p>
+              )}
             </div>
-
           </section>
-
         )}
 
         {/* ---------------------------------- */}
@@ -1268,7 +1307,7 @@ function App() {
               <div className="stat-card">
                 <Users />
                 <p>Groups Joined</p>
-                <h2>{joined.length}</h2>
+                <h2>{groups.filter(isGroupMember).length}</h2>
               </div>
 
               <div className="stat-card">
