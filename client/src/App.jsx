@@ -1720,24 +1720,31 @@ function ResourceCard({ resource, onDownload }) {
 // ----------------------------------
 
 function ChatRoom({ groups, currentUser, apiUrl, notify }) {
-  // Login API currently returns { id, name, email }; support MongoDB's _id too.
-  const userId = currentUser?.id || currentUser?._id || currentUser?.userId || "";
+  const userId = String(
+    currentUser?.id || currentUser?._id || currentUser?.userId || ""
+  );
+
   const [selectedGroupId, setSelectedGroupId] = useState("");
   const [messages, setMessages] = useState([]);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [connectionStatus, setConnectionStatus] = useState("disconnected");
   const [socket, setSocket] = useState(null);
 
   const myGroups = groups.filter(group =>
     (group.members || []).some(member =>
-      String(member?._id || member?.id || member) === String(userId)
+      String(member?._id || member?.id || member) === userId
     )
   );
 
-  // If the selected group is no longer available, clear the selection.
   useEffect(() => {
-    if (selectedGroupId && !myGroups.some(group => String(group.id || group._id) === String(selectedGroupId))) {
+    if (
+      selectedGroupId &&
+      !myGroups.some(group =>
+        String(group.id || group._id) === String(selectedGroupId)
+      )
+    ) {
       setSelectedGroupId("");
     }
   }, [groups, selectedGroupId, userId]);
@@ -1745,24 +1752,43 @@ function ChatRoom({ groups, currentUser, apiUrl, notify }) {
   useEffect(() => {
     if (!selectedGroupId || !userId) {
       setMessages([]);
+      setSocket(null);
+      setConnectionStatus("disconnected");
       return undefined;
     }
 
     let active = true;
     const token = localStorage.getItem("studyToken");
 
+    setMessages([]);
+    setChatError("");
+    setConnectionStatus("connecting");
+
     const loadMessages = async () => {
       setLoading(true);
-      setChatError("");
       try {
-        const response = await fetch(`${apiUrl}/api/chat/${selectedGroupId}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
+        const response = await fetch(
+          `${apiUrl}/api/chat/${selectedGroupId}`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`
+            }
+          }
+        );
+
         const data = await response.json();
-        if (!response.ok) throw new Error(data.message || "Could not load chat history.");
-        if (active) setMessages(Array.isArray(data.messages) ? data.messages : []);
+
+        if (!response.ok) {
+          throw new Error(data.message || "Could not load chat history.");
+        }
+
+        if (active) {
+          setMessages(Array.isArray(data.messages) ? data.messages : []);
+        }
       } catch (error) {
-        if (active) setChatError(error.message || "Could not load chat history.");
+        if (active) {
+          setChatError(error.message || "Could not load chat history.");
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -1770,52 +1796,102 @@ function ChatRoom({ groups, currentUser, apiUrl, notify }) {
 
     loadMessages();
 
-    const chatSocket = io(apiUrl, { transports: ["websocket", "polling"] });
+    const chatSocket = io(apiUrl, {
+      transports: ["websocket", "polling"],
+      reconnection: true,
+      reconnectionAttempts: 5,
+      timeout: 10000
+    });
+
     setSocket(chatSocket);
 
     chatSocket.on("connect", () => {
-      chatSocket.emit("joinGroup", { groupId: selectedGroupId, userId });
-    });
-    chatSocket.on("newMessage", incoming => {
       if (!active) return;
+      setConnectionStatus("joining");
+      setChatError("");
+      chatSocket.emit("joinGroup", {
+        groupId: selectedGroupId,
+        userId
+      });
+    });
+
+    // The backend should emit groupJoined after adding this socket to the room.
+    chatSocket.on("groupJoined", () => {
+      if (active) setConnectionStatus("connected");
+    });
+
+    chatSocket.on("newMessage", incoming => {
+      if (!active || !incoming?._id) return;
+
       setMessages(previous =>
-        previous.some(item => item._id === incoming._id)
+        previous.some(item => String(item._id) === String(incoming._id))
           ? previous
           : [...previous, incoming]
       );
     });
+
     chatSocket.on("chatError", errorMessage => {
-      if (active) setChatError(
-        typeof errorMessage === "string" ? errorMessage : "Unable to access this group chat."
+      if (!active) return;
+      setChatError(
+        typeof errorMessage === "string"
+          ? errorMessage
+          : "Unable to access this group chat."
       );
+      setConnectionStatus("error");
     });
-    chatSocket.on("connect_error", () => {
-      if (active) setChatError("Could not connect to live chat. Check that the backend is running.");
+
+    chatSocket.on("disconnect", () => {
+      if (active) setConnectionStatus("disconnected");
+    });
+
+    chatSocket.on("connect_error", error => {
+      if (!active) return;
+      console.error("Chat socket connection error:", error);
+      setChatError("Could not connect to live chat. Check the backend connection.");
+      setConnectionStatus("error");
     });
 
     return () => {
       active = false;
+      chatSocket.removeAllListeners();
       chatSocket.disconnect();
-      setSocket(null);
+      setSocket(current => current === chatSocket ? null : current);
     };
   }, [selectedGroupId, apiUrl, userId]);
 
   const sendMessage = event => {
     event.preventDefault();
+
     const cleanMessage = message.trim();
-    if (!cleanMessage || !selectedGroupId || !userId || !socket?.connected) return;
+
+    if (!cleanMessage || !selectedGroupId || !userId) return;
+
+    if (!socket?.connected || connectionStatus !== "connected") {
+      setChatError("Chat is not connected to this group yet. Please wait a moment.");
+      return;
+    }
 
     socket.emit("sendMessage", {
       groupId: selectedGroupId,
       userId,
       message: cleanMessage
     });
+
     setMessage("");
+    setChatError("");
   };
 
   const selectedGroup = myGroups.find(
     group => String(group.id || group._id) === String(selectedGroupId)
   );
+
+  const statusText = {
+    connecting: "Connecting…",
+    joining: "Joining group…",
+    connected: "Live",
+    disconnected: "Disconnected",
+    error: "Connection error"
+  }[connectionStatus];
 
   return (
     <section className="section">
@@ -1856,29 +1932,59 @@ function ChatRoom({ groups, currentUser, apiUrl, notify }) {
 
           {selectedGroup && (
             <div className="chat-box">
-              <div style={{ padding: "12px 16px", borderBottom: "1px solid #eee" }}>
-                <strong>{selectedGroup.name}</strong>
-                <p style={{ margin: "4px 0 0", color: "#777" }}>
-                  {selectedGroup.subject} · Private group chat
-                </p>
+              <div style={{
+                padding: "12px 16px",
+                borderBottom: "1px solid #eee",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "12px"
+              }}>
+                <div>
+                  <strong>{selectedGroup.name}</strong>
+                  <p style={{ margin: "4px 0 0", color: "#777" }}>
+                    {selectedGroup.subject} · Private group chat
+                  </p>
+                </div>
+                <small
+                  style={{
+                    color: connectionStatus === "connected" ? "#16803c" : "#777",
+                    whiteSpace: "nowrap"
+                  }}
+                >
+                  {statusText}
+                </small>
               </div>
 
-              <div className="chat-messages" style={{ minHeight: "280px", maxHeight: "420px", overflowY: "auto" }}>
+              <div
+                className="chat-messages"
+                style={{
+                  minHeight: "280px",
+                  maxHeight: "420px",
+                  overflowY: "auto"
+                }}
+              >
                 {loading && <p>Loading chat history...</p>}
-                {!loading && messages.length === 0 && <p>No messages yet. Start the conversation!</p>}
+                {!loading && messages.length === 0 && (
+                  <p>No messages yet. Start the conversation!</p>
+                )}
                 {messages.map(item => (
                   <div className="chat-message" key={item._id}>
                     <b>{item.sender?.name || "Student"}</b>
                     <p>{item.message}</p>
                     <small style={{ color: "#888" }}>
-                      {item.createdAt ? new Date(item.createdAt).toLocaleString() : ""}
+                      {item.createdAt
+                        ? new Date(item.createdAt).toLocaleString()
+                        : ""}
                     </small>
                   </div>
                 ))}
               </div>
 
               {chatError && (
-                <p role="alert" style={{ color: "#b42318", padding: "0 12px" }}>{chatError}</p>
+                <p role="alert" style={{ color: "#b42318", padding: "0 12px" }}>
+                  {chatError}
+                </p>
               )}
 
               <form className="chat-input" onSubmit={sendMessage}>
@@ -1887,12 +1993,22 @@ function ChatRoom({ groups, currentUser, apiUrl, notify }) {
                   onChange={event => setMessage(event.target.value)}
                   placeholder="Write a message..."
                   maxLength={2000}
-                  disabled={!socket?.connected}
+                  disabled={connectionStatus !== "connected"}
                 />
-                <button type="submit" disabled={!message.trim() || !socket?.connected}>Send</button>
+                <button
+                  type="submit"
+                  disabled={
+                    !message.trim() ||
+                    connectionStatus !== "connected"
+                  }
+                >
+                  Send
+                </button>
               </form>
-              {!socket?.connected && (
-                <p style={{ padding: "0 12px", color: "#777" }}>Connecting to live chat...</p>
+              {connectionStatus !== "connected" && (
+                <p style={{ padding: "0 12px", color: "#777" }}>
+                  Waiting for the backend to confirm that you joined this group…
+                </p>
               )}
             </div>
           )}

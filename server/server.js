@@ -10,6 +10,7 @@ import authRoutes from "./routes/authRoutes.js";
 import noteRoutes from "./routes/noteRoutes.js";
 import groupRoutes from "./routes/groupRoutes.js";
 import chatRoutes from "./routes/chatRoutes.js";
+
 import Group from "./models/Group.js";
 import ChatMessage from "./models/ChatMessage.js";
 
@@ -40,7 +41,7 @@ app.use("/api/notes", noteRoutes);
 app.use("/api/groups", groupRoutes);
 app.use("/api/chat", chatRoutes);
 
-// Real-time group chat
+// REAL-TIME GROUP CHAT
 io.on("connection", (socket) => {
   console.log("User connected:", socket.id);
 
@@ -48,36 +49,61 @@ io.on("connection", (socket) => {
     try {
       const group = await Group.findById(groupId);
 
-      if (!group || !group.members.some(
-        member => member.toString() === userId
-      )) {
+      if (!group) {
+        socket.emit("chatError", "Group not found.");
+        return;
+      }
+
+      const isMember = group.members.some(
+        member => String(member) === String(userId)
+      );
+
+      if (!isMember) {
         socket.emit("chatError", "You are not a member of this group.");
         return;
       }
 
-      socket.join(groupId);
-      socket.currentGroup = groupId;
-      socket.userId = userId;
+      // Leave previous group room
+      if (socket.currentGroup) {
+        socket.leave(socket.currentGroup);
+      }
+
+      // Join selected group room
+      socket.join(String(groupId));
+	  socket.emit("groupJoined");
+      socket.currentGroup = String(groupId);
+      socket.userId = String(userId);
+
+      console.log(`User ${userId} joined group ${groupId}`);
+
+      socket.emit("groupJoined", { groupId });
+
     } catch (error) {
+      console.error("Join group error:", error);
       socket.emit("chatError", "Unable to join group chat.");
     }
   });
 
   socket.on("sendMessage", async ({ groupId, userId, message }) => {
     try {
+      groupId = String(groupId);
+      userId = String(userId);
+
       if (
         socket.currentGroup !== groupId ||
         socket.userId !== userId ||
         !message?.trim()
       ) {
+        socket.emit("chatError", "Please join the group before sending.");
         return;
       }
 
       const group = await Group.findById(groupId);
 
       if (!group || !group.members.some(
-        member => member.toString() === userId
+        member => String(member) === userId
       )) {
+        socket.emit("chatError", "You are not a member of this group.");
         return;
       }
 
@@ -92,8 +118,13 @@ io.on("connection", (socket) => {
         "name"
       );
 
+      // Broadcast to every connected member in this group
       io.to(groupId).emit("newMessage", populatedMessage);
+
+      console.log(`Message broadcast to group ${groupId}`);
+
     } catch (error) {
+      console.error("Send message error:", error);
       socket.emit("chatError", "Message could not be sent.");
     }
   });
@@ -103,7 +134,7 @@ io.on("connection", (socket) => {
   });
 });
 
-// Start server
+// START SERVER
 const PORT = process.env.PORT || 5000;
 
 mongoose
